@@ -1,0 +1,16 @@
+# Bochs configuration for our kernel
+memory: guest=128, host=128
+
+romimage: file="C:/Program Files/Bochs-3.1/BIOS-bochs-latest"
+vgaromimage: file="C:/Program Files/Bochs-3.1/VGABIOS-lgpl-latest.bin"
+
+# VGA display
+display_library: win32
+
+# Boot from floppy
+floppya: image=os.img, status=inserted
+boot: floppy
+
+# Misc
+log: C:/Users/User/Desktop/kernel/bochs.log
+clock: sync=none

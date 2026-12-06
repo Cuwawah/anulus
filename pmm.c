@@ -2,10 +2,12 @@
 
 /* ── Bitmap-based physical page allocator ──────────────────────
  * Each bit represents one 4KB frame.  1 = used, 0 = free.
- * Bitmap is placed at 0x20000 (after kernel, below 1MB).
+ * Bitmap is placed just after the kernel image, page-aligned.
  * Frames 0-255 (first 1MB) are always reserved.
  * Frames 256+ (1MB onwards) are available for allocation.
  */
+
+extern char _kernel_end[];
 
 static u32 *bitmap       = 0;
 static u32  total_frames = 0;
@@ -31,8 +33,10 @@ void pmm_init(u32 total_mem_kb) {
     total_frames = (total_mem_kb * 1024) / PAGE_SIZE;
     used_frames  = total_frames;          /* mark all as used initially */
 
-    /* Place bitmap at 0x20000 (safe: kernel ends ~0x16000) */
-    bitmap = (u32 *)0x20000;
+    /* Place bitmap after the kernel, page-aligned.  A fixed address
+     * (0x20000) lands inside .text once the kernel exceeds 64 KB. */
+    u32 bitmap_addr = ((u32)_kernel_end + 0xFFF) & ~0xFFFu;
+    bitmap = (u32 *)bitmap_addr;
 
     /* Fill bitmap with 1s (all frames used) */
     u32 bitmap_words = (total_frames + 31) / 32;

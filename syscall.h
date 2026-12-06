@@ -19,7 +19,10 @@
 #define SYS_FREE         12
 #define SYS_GET_PAGE_SIZE 13
 #define SYS_SBRK         14
-#define SYSCALL_MAX      15
+#define SYS_OPEN         15
+#define SYS_CLOSE        16
+#define SYS_EXEC         17
+#define SYSCALL_MAX      18
 
 /* ── Syscall handler (called from INT 0x80) ──────────────────── */
 void syscall_handler(registers_t *regs);

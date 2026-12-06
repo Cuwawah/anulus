@@ -3,6 +3,7 @@
 #include "pit.h"
 #include "pmm.h"
 #include "vmm.h"
+#include "fs.h"
 
 /* ── Port I/O ────────────────────────────────────────────────── */
 static inline void outb(u16 port, u8 val) {
@@ -76,14 +77,36 @@ static u32 sys_write(u32 fd, u32 buf, u32 len, u32 b4, u32 b5) {
 }
 
 static u32 sys_read(u32 fd, u32 buf, u32 len, u32 b4, u32 b5) {
-    (void)fd; (void)b4; (void)b5;
+    (void)b4; (void)b5;
     char *b = (char *)buf;
-    u32 i;
-    for (i = 0; i < len; i++) {
-        b[i] = blocking_getchar();
-        if (b[i] == '\n') { i++; break; }
+
+    /* fd 0: keyboard */
+    if (fd == 0) {
+        u32 i;
+        for (i = 0; i < len; i++) {
+            b[i] = blocking_getchar();
+            if (b[i] == '\n') { i++; break; }
+        }
+        return i;
     }
-    return i;
+
+    /* fd >= 2: read from open file */
+    if (fd >= 2) {
+        fd_entry_t *fde = process_fd_get((int)fd);
+        if (!fde) return (u32)-1;
+        if (fde->offset >= fde->size_bytes) return 0;
+        u32 to_read = len;
+        if (to_read > fde->size_bytes - fde->offset)
+            to_read = fde->size_bytes - fde->offset;
+        int n = fs_read_file(fde->start_sector, fde->offset, to_read,
+                             (u8 *)b, to_read);
+        if (n < 0) return (u32)-1;
+        fde->offset += (u32)n;
+        return (u32)n;
+    }
+
+    /* fd 1: VGA is write-only */
+    return 0;
 }
 
 static u32 sys_yield(u32 b1, u32 b2, u32 b3, u32 b4, u32 b5) {
@@ -207,6 +230,54 @@ static u32 sys_sbrk(u32 incr, u32 b2, u32 b3, u32 b4, u32 b5) {
     return old_brk;
 }
 
+/* ── sys_open: ebx = filename pointer → returns fd or -1 ─────────── */
+static u32 sys_open(u32 name_ptr, u32 b2, u32 b3, u32 b4, u32 b5) {
+    (void)b2; (void)b3; (void)b4; (void)b5;
+    const char *name = (const char *)name_ptr;
+    u32 start_sector, size_bytes;
+    if (!fs_find_file(name, &start_sector, &size_bytes))
+        return (u32)-1;
+    int fd = process_fd_alloc();
+    if (fd < 0) return (u32)-1;
+    fd_entry_t *fde = process_fd_get(fd);
+    fde->start_sector = start_sector;
+    fde->size_bytes = size_bytes;
+    fde->offset = 0;
+    return (u32)fd;
+}
+
+/* ── sys_close: ebx = fd → returns 0 ─────────────────────────────── */
+static u32 sys_close(u32 fd, u32 b2, u32 b3, u32 b4, u32 b5) {
+    (void)b2; (void)b3; (void)b4; (void)b5;
+    process_fd_free((int)fd);
+    return 0;
+}
+
+/* ── sys_exec: ebx = filename pointer → loads program from FS,      */
+/*            creates a ring-3 user process, returns pid or 0 ─────── */
+static u32 sys_exec(u32 name_ptr, u32 b2, u32 b3, u32 b4, u32 b5) {
+    (void)b2; (void)b3; (void)b4; (void)b5;
+    const char *name = (const char *)name_ptr;
+    u32 start_sector, size_bytes;
+    if (!fs_find_file(name, &start_sector, &size_bytes))
+        return 0;
+    if (size_bytes == 0 || size_bytes > PAGE_SIZE)
+        return 0;
+
+    /* Allocate a temporary page to hold the file while we create the proc */
+    u32 tmp_phys = pmm_alloc_page();
+    if (!tmp_phys) return 0;
+
+    if (fs_read_file(start_sector, 0, size_bytes, (u8 *)tmp_phys, size_bytes) < 0) {
+        pmm_free_page(tmp_phys);
+        return 0;
+    }
+
+    u32 pid = process_create_user_blob(name, (u8 *)tmp_phys, size_bytes);
+    pmm_free_page(tmp_phys);
+    return pid;
+}
+
 /* ── Dispatch table ──────────────────────────────────────────── */
 
 static syscall_fn syscall_table[SYSCALL_MAX] = {
@@ -225,6 +296,9 @@ static syscall_fn syscall_table[SYSCALL_MAX] = {
     [SYS_FREE]          = sys_free,
     [SYS_GET_PAGE_SIZE] = sys_get_page_size,
     [SYS_SBRK]          = sys_sbrk,
+    [SYS_OPEN]          = sys_open,
+    [SYS_CLOSE]         = sys_close,
+    [SYS_EXEC]          = sys_exec,
 };
 
 /* ── Main handler (called from INT 0x80 ISR) ─────────────────── */

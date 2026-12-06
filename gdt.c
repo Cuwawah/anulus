@@ -71,11 +71,11 @@ void gdt_init(void) {
 
 void gdt_install_tss(u32 kernel_stack) {
     u32 base = (u32)&tss;
-    u32 limit = base + sizeof(tss) - 1;
+    u32 limit = sizeof(tss) - 1;
 
-    gdt_set_gate(5, base, limit & 0xFFFF,
+    gdt_set_gate(5, base, limit,
                  0x89,                     /* present, ring 0, 32-bit TSS (available) */
-                 0x00);
+                 0x00);                    /* byte granularity */
 
     /* Zero out TSS */
     u8 *dst = (u8 *)&tss;

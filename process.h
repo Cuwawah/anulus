@@ -12,6 +12,15 @@
 
 #define MAX_PROCS       16
 #define PROC_STACK_SIZE 4096   /* 4 KB kernel stack per process */
+#define MAX_FDS         8      /* max open files per process */
+
+/* ── File descriptor entry ──────────────────────────────────────── */
+typedef struct {
+    int     in_use;      /* 1 if this fd slot is open */
+    u32     start_sector;/* file start sector on disk */
+    u32     offset;      /* current read offset (bytes) */
+    u32     size_bytes;  /* total file size in bytes */
+} fd_entry_t;
 
 /* ── Task Control Block ───────────────────────────────────────── */
 typedef struct process {
@@ -28,6 +37,7 @@ typedef struct process {
     u32 heap_base;         /* start of heap (rounded up after code+stack) */
     u32 heap_brk;          /* current heap break */
     struct process *next;  /* linked list for scheduler */
+    fd_entry_t fd_table[MAX_FDS]; /* open file descriptors */
 } process_t;
 
 /* ── API ──────────────────────────────────────────────────────── */
@@ -43,6 +53,11 @@ u32  process_get_pid(void);
 u32  process_get_count(void);
 process_t *process_get_current(void);
 
+/* ── File descriptor helpers ────────────────────────────────────── */
+int  process_fd_alloc(void);
+void process_fd_free(int fd);
+fd_entry_t *process_fd_get(int fd);
+
 /* ── Built-in tasks ───────────────────────────────────────────── */
 void idle_task(void);
 
@@ -54,7 +69,9 @@ extern u32 proc_count;
 extern volatile int sched_locked;
 
 /* ── Assembly: context switch + first-time entry ──────────────── */
-u32 context_switch(u32 new_esp, u32 new_cr3);
+/* old_esp_out receives the yielder's saved ESP before the stacks are
+ * swapped — see context_switch.s. */
+void context_switch(u32 new_esp, u32 new_cr3, u32 *old_esp_out);
 void process_entry(u32 *stack, void (*entry)(void));
 
 #endif

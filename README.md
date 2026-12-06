@@ -5,7 +5,7 @@ A hobby operating system kernel written from scratch for i386. Boots from a 1.44
 ## Features
 
 - **Custom bootloader** — two-stage, loads kernel from floppy via BIOS INT 0x13 with DMA-aware chunked reads, retries, and controller reset
-- **Physical memory manager** — bitmap-based PMM at 0x20000
+- **Physical memory manager** — bitmap-based PMM placed just after the kernel image (page-aligned, follows `_kernel_end`)
 - **Virtual memory** — two-level page tables, identity-mapped, per-process page directories with clone/free
 - **Preemptive scheduling** — 100 Hz PIT timer, round-robin with 5-tick quantum, ring-3 processes preempted directly
 - **Ring-3 user mode** — IRET-based transition to CPL 3, position-independent user programs
@@ -33,6 +33,21 @@ make        # build os.img
 make run    # build + launch Bochs
 make clean  # remove artifacts
 ```
+
+### Windows setup (this machine)
+
+Toolchain is a portable, user-scope install under `C:\Users\UWAWAH\anulus-tools`
+(no admin rights needed):
+
+| Tool | Location | Source |
+|------|----------|--------|
+| clang / ld.lld / llvm-objcopy | `anulus-tools\llvm\llvm-mingw-20260922-ucrt-x86_64\bin` | [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) |
+| nasm 3.02, make 4.4.1 | `anulus-tools\bin` | nasm.us, ezwinports |
+| Bochs 3.1 | `anulus-tools\bochs` | [Bochs releases](https://github.com/bochs-emu/Bochs/releases) |
+
+`anulus-tools\bin` and the llvm-mingw `bin` are on the user PATH.
+`make` uses Git Bash (`SHELL = C:/PROGRA~1/Git/bin/bash.exe`) for image assembly.
+The Makefile hardcodes these paths at the top — override with e.g. `make CC=/path/to/clang`.
 
 ## Shell commands
 

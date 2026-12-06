@@ -10,6 +10,7 @@
 #include "gdt.h"
 #include "process.h"
 #include "syscall.h"
+#include "fs.h"
 
 /* ----- types ------------------------------------------------ */
 typedef signed int         i32;
@@ -24,6 +25,23 @@ static inline u8 inb(u16 port) {
     asm volatile ("inb %1, %0" : "=a"(ret) : "Nd"(port));
     return ret;
 }
+
+/* Boot-time keyboard path self-test (0 = remove the guest-side probe) */
+#define KB_SELFTEST 0
+
+/* Mirror guest diagnostics to Bochs' port_e9_hack (host stdout/log). */
+static void dbg_puts(const char *s) {
+    while (*s) outb(0xE9, (u8)*s++);
+}
+
+static void dbg_hex8(u8 v) {
+    char b[3];
+    b[0] = "0123456789abcdef"[v >> 4];
+    b[1] = "0123456789abcdef"[v & 15];
+    b[2] = 0;
+    dbg_puts(b);
+}
+
 
 /* ----- VGA text mode ---------------------------------------- */
 #define VGA_ADDR  0xB8000
@@ -136,9 +154,12 @@ static const char sc_to_ascii[128] = {
 static void keyboard_irq_handler(registers_t *regs) {
     (void)regs;
     u8 sc = inb(0x60);
+    dbg_puts("irq1 sc=");
+    dbg_hex8(sc);
+    dbg_puts("\n");
     if (sc & 0x80) return;           /* key-release */
     char c = sc_to_ascii[sc];
-    if (c) kb_push(c);
+    if (c) { kb_push(c); dbg_puts("irq1: push\n"); }
 }
 
 /* ----- string helpers --------------------------------------- */
@@ -170,7 +191,7 @@ static void parse_multiboot1(u32 info_addr) {
     }
     /* bootloader_name at bit 9 (offset 284 bytes = 71 u32s) */
     if (flags & (1 << 9)) {
-        mb_bootloader = (const char *)(info_addr + 284);
+        mb_bootloader = (const char *)((const u8 *)info_addr + 284);
     }
 }
 
@@ -210,6 +231,9 @@ static void cmd_help(void) {
     vga_puts("  colors  - show color palette\n");
     vga_puts("  ticks   - show PIT timer tick count\n");
     vga_puts("  div0    - trigger divide-by-zero exception\n");
+    vga_puts("  ls      - list files on disk\n");
+    vga_puts("  cat <f> - print file contents\n");
+    vga_puts("  exec <f>- run program from disk\n");
 }
 
 static void cmd_info(void) {
@@ -435,6 +459,75 @@ static void cmd_div0(void) {
     (void)c;
 }
 
+static char buf_ls[16];
+
+/* ── ls command: list files on disk ───────────────────────────────── */
+static void fs_list_print(const char *name, u32 size_bytes, void *arg) {
+    (void)arg;
+    char buf[16];
+    vga_puts("  ");
+    vga_puts(name);
+    /* pad name to 16 cols */
+    int len = str_len(name);
+    for (int j = len; j < 16; j++) vga_putchar(' ');
+    vga_puts("  ");
+    num_to_str(size_bytes, buf);
+    vga_puts(buf);
+    vga_puts(" bytes\n");
+}
+
+static void cmd_ls(void) {
+    vga_puts("Files on disk:\n");
+    int n = fs_list_files(fs_list_print, 0);
+    num_to_str((u32)n, buf_ls);
+    vga_puts("Total: ");
+    vga_puts(buf_ls);
+    vga_puts(" file(s)\n");
+}
+
+/* ── cat command: print file contents ─────────────────────────────── */
+static void cmd_cat(const char *name) {
+    u32 start_sector, size_bytes;
+    if (!fs_find_file(name, &start_sector, &size_bytes)) {
+        vga_puts("cat: file not found: ");
+        vga_puts(name);
+        vga_putchar('\n');
+        return;
+    }
+    u8 buf[512];
+    u32 offset = 0;
+    while (offset < size_bytes) {
+        u32 to_read = size_bytes - offset;
+        if (to_read > 512) to_read = 512;
+        int n = fs_read_file(start_sector, offset, to_read, buf, 512);
+        if (n < 0) break;
+        for (int i = 0; i < n; i++) {
+            vga_putchar((char)buf[i]);
+        }
+        offset += (u32)n;
+    }
+}
+
+/* ── exec command: load and run program from disk ─────────────────── */
+static void cmd_exec(const char *name) {
+    /* Inline sys_exec via INT 0x80 */
+    u32 pid;
+    asm volatile("int $0x80" : "=a"(pid) : "a"(SYS_EXEC), "b"(name));
+    if (pid) {
+        vga_puts("Started ");
+        vga_puts(name);
+        vga_puts(" (PID ");
+        char nbuf[16];
+        num_to_str(pid, nbuf);
+        vga_puts(nbuf);
+        vga_puts(")\n");
+    } else {
+        vga_puts("exec: failed to start ");
+        vga_puts(name);
+        vga_putchar('\n');
+    }
+}
+
 /* ── Process list command ─────────────────────────────────────── */
 static const char *state_names[] = { "CREATED", "READY", "RUNNING", "BLOCKED", "DONE" };
 
@@ -503,6 +596,11 @@ static void shell_process(void) {
     else if (str_eq(p, "colors"))   cmd_colors();
     else if (str_eq(p, "ticks"))    cmd_ticks();
     else if (str_eq(p, "div0"))     cmd_div0();
+    else if (str_eq(p, "ls"))       cmd_ls();
+    else if (str_starts_with(p, "cat "))
+        cmd_cat(p + 4);
+    else if (str_starts_with(p, "exec "))
+        cmd_exec(p + 5);
     else if (str_eq(p, "ps"))       cmd_ps();
     else if (str_starts_with(p, "kill "))
         cmd_kill(p + 5);
@@ -526,6 +624,7 @@ static void shell_process(void) {
 
 /* ── Shell task: runs as a process ────────────────────────────── */
 static void shell_task(void) {
+    dbg_puts("shell: enter\n");
     vga_puts("anulus> ");
     cmd_len = 0;
 
@@ -537,6 +636,12 @@ static void shell_task(void) {
         }
 
         char c = kb_pop();
+        {
+            dbg_puts("shell: pop '");
+            if (c >= 32 && c < 127) { char b[2] = { c, 0 }; dbg_puts(b); }
+            else dbg_puts(".");
+            dbg_puts("'\n");
+        }
 
         if (c == '\n') {
             vga_putchar('\n');
@@ -559,6 +664,96 @@ static void shell_task(void) {
         }
     }
 }
+
+/* ----- boot-time keyboard path self-test --------------------- *
+ * Proves the guest half of the input pipeline independently of
+ * host-side key injection: the 8042 is told to park a scancode in
+ * its output buffer (command 0xD2), which raises IRQ1 exactly like
+ * a real keystroke.  The IRQ handler then does inb(0x60) ->
+ * sc_to_ascii -> kb_push, and the shell pops/echoes it once
+ * multitasking starts.                                              */
+#if KB_SELFTEST
+#define KBD_NOINLINE __attribute__((noinline))
+
+static KBD_NOINLINE void kbd_wait_status(u8 mask, u8 want) {
+    for (int t = 0; t < 400000; t++)
+        if ((inb(0x64) & mask) == want) return;
+}
+
+/* Make sure the 8042 will raise IRQ1 for keyboard data. */
+static KBD_NOINLINE void kbd_enable_kie(void) {
+    kbd_wait_status(0x02, 0x00);       /* input buffer empty  */
+    outb(0x64, 0x20);                  /* read command byte   */
+    kbd_wait_status(0x01, 0x01);       /* output buffer full  */
+    u8 cmd = inb(0x60);
+    if (cmd & 0x01) return;            /* already enabled     */
+    kbd_wait_status(0x02, 0x00);
+    outb(0x64, 0x60);                  /* write command byte  */
+    kbd_wait_status(0x02, 0x00);
+    outb(0x60, (u8)(cmd | 0x01));
+}
+
+static KBD_NOINLINE int kbd_inject(char c) {
+    int sc = -1;
+    #pragma clang loop unroll(disable)
+    for (int i = 1; i < 128; i++)
+        if (sc_to_ascii[i] == c) { sc = i; break; }
+    if (sc < 0) return 0;
+
+    kbd_wait_status(0x02, 0x00);       /* input buffer empty  */
+    outb(0x64, 0xD2);                  /* next byte -> outbuf */
+    kbd_wait_status(0x02, 0x00);
+    outb(0x60, (u8)sc);
+    kbd_wait_status(0x20, 0x00);       /* IRQ1 handler drained */
+    return 1;
+}
+
+static KBD_NOINLINE void kb_selftest(void) {
+    static const char want[] = "ticks\n";
+    int n = (int)sizeof(want) - 1;
+
+    vga_puts("  KB selftest: 8042 -> IRQ1 -> kb_push ... ");
+    dbg_puts("KB selftest: ");
+
+    kbd_enable_kie();
+    int start = kb_head;
+    for (int i = 0; i < n; i++) kbd_inject(want[i]);
+
+    /* Did every byte make it into the ring buffer untouched? */
+    int ok = 1, idx = start;
+    for (int i = 0; i < n && ok; i++) {
+        if (idx == kb_head || kb_buf[idx] != want[i]) ok = 0;
+        idx = (idx + 1) % KB_BUF_SIZE;
+    }
+
+    char tmp[40];
+    if (ok) {
+        vga_puts("OK\n");
+        dbg_puts("OK\n");
+        return;
+    }
+
+    /* Injection path failed — report what actually landed, then reset
+     * the queue and push directly so the shell half still runs. */
+    vga_puts("FAIL (");
+    int got = 0, idx2 = start;
+    while (idx2 != kb_head && got < 36) {
+        tmp[got++] = "0123456789abcdef"[(u8)kb_buf[idx2] >> 4];
+        tmp[got++] = "0123456789abcdef"[(u8)kb_buf[idx2] & 15];
+        tmp[got++] = ' ';
+        idx2 = (idx2 + 1) % KB_BUF_SIZE;
+    }
+    tmp[got] = 0;
+    vga_puts(got ? tmp : "-");
+    vga_puts(") direct kb_push\n");
+    dbg_puts("FAIL\n");
+
+    kb_head = 0;
+    kb_tail = 0;
+    for (int i = 0; i < n; i++) kb_push(want[i]);
+    dbg_puts("selftest: direct push done\n");
+}
+#endif
 
 /* ----- boot splash ------------------------------------------ */
 static const char *splash_art[] = {
@@ -613,12 +808,30 @@ void kmain(u32 mb_magic, u32 mb_info) {
     irq_init();
     pit_init(100);                        /* 100 Hz PIT */
     irq_register(1, keyboard_irq_handler);/* IRQ 1 → keyboard */
+    irq_enable(1);                        /* unmask — irq_init() only restores the BIOS mask */
 
     /* ── initialize physical memory manager ─────────────────── */
+    /* Without memory info every pmm_alloc_page() fails, the page
+     * directory lands at physical 0, and enable_paging() triple
+     * faults. Fall back to the emulator's configured RAM size. */
+    if (mb_total_mem_kb == 0)
+        mb_total_mem_kb = 128 * 1024;
     pmm_init(mb_total_mem_kb);
 
     /* ── initialize virtual memory (paging) ─────────────────── */
     vmm_init(mb_total_mem_kb);
+
+    /* ── initialize filesystem from initrd (embedded in kernel ELF) ── */
+    {
+        extern u8 _binary_initrd_bin_start[];
+        extern u8 _binary_initrd_bin_end[];
+        u32 initrd_addr = (u32)_binary_initrd_bin_start;
+
+        int fs_ret = fs_init_memory(initrd_addr, 0);
+        dbg_puts("fs: init ret=");
+        dbg_hex8((u8)fs_ret);
+        dbg_puts("\n");
+    }
 
     /* ── initialize GDT + TSS ───────────────────────────────── */
     gdt_init();
@@ -636,6 +849,16 @@ void kmain(u32 mb_magic, u32 mb_info) {
     vga_set_color(VGA_BLACK, VGA_LIGHT_CYAN);
     vga_puts("  Anulus v0.1 — kernel booted successfully.\n\n");
     vga_set_color(VGA_BLACK, VGA_WHITE);
+
+    /* Boot-time filesystem self-test: list files on disk */
+    cmd_ls();
+    vga_putchar('\n');
+
+#if KB_SELFTEST
+    kb_selftest();
+    vga_putchar('\n');
+    dbg_puts("kmain: -> process_start\n");
+#endif
 
     /* ── Start multitasking (never returns to kmain) ────────── */
     process_start();

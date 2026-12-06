@@ -16,12 +16,8 @@ static process_t *ready_tail = 0;
 static u32 next_pid = 1;
 u32 proc_count = 0;
 
-/* Scheduler reentrancy guard (set around queue ops + context_switch) */
+/* Scheduler reentrancy guard (set around queue ops) */
 volatile int sched_locked = 0;
-/* Yielder at last switch — global (not stack-local) so the correct
- * TCB gets the saved ESP even though context_switch returns in the
- * resumed process's frame. */
-static process_t *last_yielder = 0;
 
 /* ── Idle task: runs when nothing else is ready ───────────────── */
 void idle_task(void) {
@@ -75,6 +71,14 @@ u32 process_create(const char *name, void (*entry)(void)) {
     proc->heap_base = 0;
     proc->heap_brk = 0;
 
+    /* Initialize FD table */
+    for (int i = 0; i < MAX_FDS; i++) {
+        proc->fd_table[i].in_use = 0;
+        proc->fd_table[i].start_sector = 0;
+        proc->fd_table[i].offset = 0;
+        proc->fd_table[i].size_bytes = 0;
+    }
+
     /* Copy name */
     char *d = proc->name;
     const char *s = name;
@@ -85,21 +89,23 @@ u32 process_create(const char *name, void (*entry)(void)) {
     /* Build initial stack frame (what context_switch pops):
      *
      *  Stack grows DOWN. sp starts at top of page.
+     *  context_switch pops edi, esi, ebx, ebp then rets, so the frame
+     *  must read EDI, ESI, EBX, EBP, entry_point at ascending addresses.
      *
      *  [entry_point]    ← return address for context_switch's `ret`
      *  [0]              ← EBP  (popped 4th)
-     *  [0]              ← EDI  (popped 3rd)
+     *  [0]              ← EBX  (popped 3rd)
      *  [0]              ← ESI  (popped 2nd)
-     *  [0]              ← EBX  (popped 1st)
+     *  [0]              ← EDI  (popped 1st)
      *                     ↑ ESP points here (context_switch reads new_esp)
      */
     u32 *sp = (u32 *)(stack_phys + PAGE_SIZE);
 
     *--sp = (u32)entry;     /* return address (EIP) */
     *--sp = 0;              /* EBP */
-    *--sp = 0;              /* EDI */
-    *--sp = 0;              /* ESI */
     *--sp = 0;              /* EBX */
+    *--sp = 0;              /* ESI */
+    *--sp = 0;              /* EDI */
 
     proc->stack_ptr = sp;
 
@@ -162,6 +168,14 @@ u32 process_create_user_blob(const char *name, u8 *blob, u32 blob_size) {
     proc->ustack_phys = ustack_phys;
     proc->heap_base = ucode_phys + PAGE_SIZE;
     proc->heap_brk = proc->heap_base;
+
+    /* Initialize FD table */
+    for (int i = 0; i < MAX_FDS; i++) {
+        proc->fd_table[i].in_use = 0;
+        proc->fd_table[i].start_sector = 0;
+        proc->fd_table[i].offset = 0;
+        proc->fd_table[i].size_bytes = 0;
+    }
 
     /* Identity-map kernel stack into process PD */
     vmm_map_page_pd((u32)proc->page_dir, kstack_phys, kstack_phys,
@@ -257,6 +271,8 @@ void process_yield(void) {
 
     process_t *old = current;
 
+    sched_locked = 1;
+
     /* If still runnable, put it at the back of the ready queue */
     if (old->state == PROC_RUNNING) {
         old->state = PROC_READY;
@@ -272,29 +288,33 @@ void process_yield(void) {
 
     /* Pick next from ready queue */
     process_t *next = ready_head;
-    if (next) {
-        ready_head = next->next;
-        if (!ready_head) ready_tail = 0;
+    if (!next) {
+        sched_locked = 0;
+        return;
     }
+    ready_head = next->next;
+    if (!ready_head) ready_tail = 0;
 
-    if (!next || next == old) {
-        if (old->state == PROC_RUNNING)
-            return;  /* nothing to switch to */
+    if (next == old) {
+        old->state = PROC_RUNNING;
+        sched_locked = 0;
+        return;
     }
 
     next->state = PROC_RUNNING;
     current = next;
 
-    /* Save old stack, switch to new stack and page tables.
-     * NOTE: context_switch returns in the RESUMED process's frame,
-     * so `old` here is the resumed process, not the yielder.
-     * last_yielder (global) identifies the true owner of old_sp. */
-    sched_locked = 1;
-    last_yielder = old;
-    u32 old_sp = context_switch((u32)next->stack_ptr, (u32)next->page_dir);
-    if (last_yielder)
-        last_yielder->stack_ptr = (u32 *)old_sp;
+    /* Queue manipulation is done. A timer IRQ cannot nest another
+     * process_yield here: process_yield only ever runs in ring 0, and
+     * timer_irq defers when the interrupted CS is ring 0. */
     sched_locked = 0;
+
+    /* context_switch writes old->stack_ptr before swapping stacks. It
+     * must not be assigned from the return value: the resumed context
+     * may be a process that has never run, in which case this frame is
+     * never resumed and the yielder would keep a stale stack_ptr. */
+    context_switch((u32)next->stack_ptr, (u32)next->page_dir,
+                   (u32 *)&old->stack_ptr);
 }
 
 /* ── Exit: current process terminates itself ──────────────────── */
@@ -387,4 +407,37 @@ u32 process_get_count(void) {
 
 process_t *process_get_current(void) {
     return current;
+}
+
+/* ── File descriptor helpers ────────────────────────────────────── */
+
+/* Allocate a free fd slot. Returns fd index (0..MAX_FDS-1) or -1. */
+int process_fd_alloc(void) {
+    if (!current) return -1;
+    for (int i = 0; i < MAX_FDS; i++) {
+        if (!current->fd_table[i].in_use) {
+            current->fd_table[i].in_use = 1;
+            current->fd_table[i].start_sector = 0;
+            current->fd_table[i].offset = 0;
+            current->fd_table[i].size_bytes = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+void process_fd_free(int fd) {
+    if (!current) return;
+    if (fd < 0 || fd >= MAX_FDS) return;
+    current->fd_table[fd].in_use = 0;
+    current->fd_table[fd].start_sector = 0;
+    current->fd_table[fd].offset = 0;
+    current->fd_table[fd].size_bytes = 0;
+}
+
+fd_entry_t *process_fd_get(int fd) {
+    if (!current) return 0;
+    if (fd < 0 || fd >= MAX_FDS) return 0;
+    if (!current->fd_table[fd].in_use) return 0;
+    return &current->fd_table[fd];
 }

@@ -1,12 +1,19 @@
 # Makefile — build kernel + bootloader floppy and run in Bochs
+#
+# Toolchain: portable user-scope install (no admin needed), see README.
+# Any tool can be overridden on the command line: make CC=/path/to/clang
 
-CC      = /c/Users/User/LLVM/bin/clang
-AS      = /mingw64/bin/nasm
-LD      = /c/Users/User/LLVM/bin/ld.lld
-OBJCOPY = /c/Users/User/LLVM/bin/llvm-objcopy
-BOCHS   = "/c/Program Files/Bochs-3.1/bochs.exe"
+TOOLS    = C:/Users/UWAWAH/anulus-tools
+LLVM_BIN = $(TOOLS)/llvm/llvm-mingw-20260922-ucrt-x86_64/bin
+
+CC      = $(LLVM_BIN)/clang.exe
+AS      = $(TOOLS)/bin/nasm.exe
+LD      = $(LLVM_BIN)/ld.lld.exe
+OBJCOPY = $(LLVM_BIN)/llvm-objcopy.exe
+BOCHS   = $(TOOLS)/bochs/bochs.exe
 BASH    = /usr/bin/bash
-export PATH := /mingw64/bin:/usr/bin:$(PATH)
+SHELL   = C:/PROGRA~1/Git/bin/bash.exe
+export PATH := /usr/bin:$(PATH)
 
 TARGET_TRIPLE = i386-pc-none-elf
 
@@ -16,7 +23,7 @@ CFLAGS  = --target=$(TARGET_TRIPLE) -m32 -ffreestanding -fno-pic \
 ASFLAGS = -f elf32
 LDFLAGS = -T linker.ld -m elf_i386 -nostdlib --nmagic
 
-OBJS    = boot.o kernel.o idt.o isr.o irq.o pit.o isr_stub.o pmm.o vmm.o gdt.o process.o context_switch.o process_entry.o syscall.o user_mode_entry.o prog_counter.o prog_echo.o prog_hang.o
+OBJS    = boot.o kernel.o idt.o isr.o irq.o pit.o isr_stub.o pmm.o vmm.o gdt.o process.o context_switch.o process_entry.o syscall.o user_mode_entry.o prog_counter.o prog_echo.o prog_hang.o fs.o initrd.o
 KERNEL_ELF = kernel.elf
 KERNEL_BIN = kernel.bin
 BOOTSECT = bootsect.bin
@@ -45,6 +52,12 @@ pit.o: pit.c pit.h irq.h idt.h
 
 pmm.o: pmm.c pmm.h idt.h
 	$(CC) $(CFLAGS) $< -o $@
+
+fs.o: fs.c fs.h
+	$(CC) $(CFLAGS) $< -o $@
+
+initrd.o: initrd.bin
+	$(OBJCOPY) -I binary -O elf32-i386 $< $@
 
 vmm.o: vmm.c vmm.h pmm.h idt.h
 	$(CC) $(CFLAGS) $< -o $@
@@ -91,7 +104,7 @@ $(BOOTSECT): bootsect.s
 	$(AS) -f bin $< -o $@
 
 # Floppy image = bootloader (sector 0) + kernel (sector 1+), padded to 1.44MB
-# NOTE: keep kernel.bin under SECTORS_TO_LOAD*512 (350*512=179200). Checked in CI/PowerShell.
+# NOTE: kernel.bin must stay under SECTORS_TO_LOAD*512 (300*512=153600).
 $(FLOPPY): $(BOOTSECT) $(KERNEL_BIN)
 	$(BASH) -c "cat $(BOOTSECT) $(KERNEL_BIN) > $(FLOPPY) && truncate -s 1474560 $(FLOPPY) 2>/dev/null; if [ ! -f /usr/bin/truncate ]; then dd if=/dev/zero of=$(FLOPPY) bs=1 count=1 seek=1474559 conv=notrunc 2>/dev/null; fi"
 

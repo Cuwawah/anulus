@@ -7,7 +7,7 @@
 
 KERNEL_SEG    equ 0x1000        ; real mode segment (0x1000:0x0000 = 0x10000)
 KERNEL_OFFSET equ 0x0000
-SECTORS_TO_LOAD equ 350         ; load 350 sectors (175 KB, enough for kernel + embedded progs)
+SECTORS_TO_LOAD equ 320        ; load 320 sectors (160 KB; kernel.bin must stay < 163840)
 SECTORS_PER_TRACK equ 18
 MB1_MAGIC     equ 0x2BADB002    ; multiboot1 magic (in EAX)
 FLOPPY_DRIVE  equ 0x00

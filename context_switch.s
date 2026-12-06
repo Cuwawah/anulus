@@ -1,11 +1,17 @@
 ; context_switch.s — low-level register save/restore for task switching
 ;
-; u32 context_switch(u32 new_esp, u32 new_cr3);
+; void context_switch(u32 new_esp, u32 new_cr3, u32 *old_esp_out);
 ;
 ; Saves callee-saved registers onto current stack.
 ; Switches CR3 (page tables) and to new stack.
 ; Restores registers, returns.
-; Return value = old ESP (for saving into TCB).
+;
+; The yielder's saved ESP is written through old_esp_out *before* the
+; stacks are swapped. It cannot be collected by the caller afterwards:
+; the new context may be a process that has never run (its frame is the
+; one built by process_create), in which case execution never returns
+; to the yielder's process_yield() frame and the bookkeeping would be
+; lost forever — leaving the TCB with a stale stack_ptr.
 ;
 ; Also updates TSS esp0 so that the next ring 3→ring 0 transition
 ; (interrupt/syscall) uses the new process's kernel stack.
@@ -15,10 +21,11 @@ global context_switch
 extern gdt_tss_ptr
 
 context_switch:
-    ; Stack on entry: [ret_addr] [new_esp] [new_cr3]
+    ; Stack on entry: [ret_addr] [new_esp] [new_cr3] [old_esp_out]
     ;   [esp+0]  = ret_addr
     ;   [esp+4]  = new_esp
     ;   [esp+8]  = new_cr3
+    ;   [esp+12] = old_esp_out
     push ebp
     push ebx
     push esi
@@ -31,9 +38,15 @@ context_switch:
     ;   [esp+16] = ret_addr
     ;   [esp+20] = new_esp
     ;   [esp+24] = new_cr3
+    ;   [esp+28] = old_esp_out
 
     ; EAX = current ESP (saved regs on old stack = old_esp)
     mov eax, esp
+
+    ; Publish the yielder's saved stack pointer while we are still on
+    ; the yielder's stack and address space.
+    mov edx, [esp + 28]
+    mov [edx], eax
 
     ; ── Update TSS esp0 for next ring 3→ring 0 transition ──────
     ; tss.esp0 = top of new process's kernel stack
